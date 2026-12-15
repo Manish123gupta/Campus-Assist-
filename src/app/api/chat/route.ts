@@ -10,15 +10,24 @@ import { ChatHistoryItem } from "@/types/chat";
 export const runtime = "nodejs";
 
 /**
- * Currently supported, cost-effective Gemini text model.
- * Runs exclusively on the server inside this API route.
+ * Primary cost-effective Gemini text model, plus backup model used
+ * automatically if the primary model stays overloaded (HTTP 503).
  */
-const GEMINI_MODEL = "gemini-3.1-flash-lite";
+const PRIMARY_GEMINI_MODEL = "gemini-3.1-flash-lite";
+const BACKUP_GEMINI_MODEL = "gemini-3.5-flash-lite";
 
 /**
  * Official Gemini Developer API endpoint (never Vertex AI).
  */
 const GEMINI_DEVELOPER_API_URL = "https://generativelanguage.googleapis.com";
+
+/**
+ * Conservative retry budget tuned for Vercel serverless timeouts:
+ * up to 2 attempts per model (initial + 1 retry) with short exponential backoff + jitter.
+ */
+const MAX_ATTEMPTS_PER_MODEL = 2;
+const INITIAL_BACKOFF_MS = 400;
+const MAX_BACKOFF_MS = 1200;
 
 /**
  * Maximum number of past messages sent as conversation context
@@ -187,6 +196,163 @@ function parseGeminiError(error: unknown): ParsedGeminiError {
 }
 
 /**
+ * Returns true only for temporary overload / rate-limit errors (503 / 429).
+ * Permanent errors (400, 401, 403, 404, invalid API key) are never retried.
+ */
+function isTemporaryOverloadError(parsed: ParsedGeminiError): boolean {
+  if (parsed.httpStatus === 503 || parsed.httpStatus === 429) {
+    return true;
+  }
+  return (
+    parsed.errorCode === "UNAVAILABLE" ||
+    parsed.errorCode === "RESOURCE_EXHAUSTED"
+  );
+}
+
+/**
+ * Calculates exponential backoff with random jitter to prevent retry storms
+ * while keeping delays short enough for Vercel serverless timeouts.
+ */
+function getBackoffWithJitterMs(retryIndex: number): number {
+  const exponential = Math.min(
+    INITIAL_BACKOFF_MS * 2 ** retryIndex,
+    MAX_BACKOFF_MS
+  );
+  const jitter = Math.floor(Math.random() * 250);
+  return exponential + jitter;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+interface ModelAttemptResult {
+  replyText: string;
+  modelUsed: string;
+  attemptsUsed: number;
+}
+
+/**
+ * Calls a specific Gemini model with limited retries on temporary 503/429 errors.
+ * Throws immediately on permanent errors (such as invalid API key or permission errors).
+ */
+async function sendWithModelRetries(params: {
+  ai: GoogleGenAI;
+  model: string;
+  history: Content[];
+  systemInstruction: string;
+  message: string;
+}): Promise<{ replyText: string; attemptsUsed: number }> {
+  const { ai, model, history, systemInstruction, message } = params;
+  let lastError: unknown;
+
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS_PER_MODEL; attempt++) {
+    try {
+      const chat = ai.chats.create({
+        model,
+        history,
+        config: {
+          systemInstruction,
+        },
+      });
+
+      const response = await chat.sendMessage({ message });
+      const replyText = response.text?.trim() ?? "";
+
+      return { replyText, attemptsUsed: attempt };
+    } catch (error) {
+      lastError = error;
+      const parsed = parseGeminiError(error);
+
+      if (!isTemporaryOverloadError(parsed)) {
+        throw error;
+      }
+
+      if (attempt < MAX_ATTEMPTS_PER_MODEL) {
+        const delayMs = getBackoffWithJitterMs(attempt - 1);
+        console.warn("[CampusAssist /api/chat] Temporary Gemini error, retrying", {
+          model,
+          attempt,
+          httpStatus: parsed.httpStatus,
+          errorCode: parsed.errorCode,
+          retryAfterMs: delayMs,
+          sanitizedMessage: parsed.sanitizedMessage,
+        });
+        await sleep(delayMs);
+      }
+    }
+  }
+
+  throw lastError;
+}
+
+/**
+ * Tries the primary model first with retries, then falls back to the backup
+ * model if the primary model still fails with 503 UNAVAILABLE (or 429).
+ */
+async function generateReplyWithFallback(params: {
+  ai: GoogleGenAI;
+  history: Content[];
+  systemInstruction: string;
+  message: string;
+}): Promise<ModelAttemptResult> {
+  const { ai, history, systemInstruction, message } = params;
+
+  try {
+    const primaryResult = await sendWithModelRetries({
+      ai,
+      model: PRIMARY_GEMINI_MODEL,
+      history,
+      systemInstruction,
+      message,
+    });
+
+    return {
+      replyText: primaryResult.replyText,
+      modelUsed: PRIMARY_GEMINI_MODEL,
+      attemptsUsed: primaryResult.attemptsUsed,
+    };
+  } catch (primaryError) {
+    const parsedPrimary = parseGeminiError(primaryError);
+
+    const shouldTryBackup =
+      parsedPrimary.httpStatus === 503 ||
+      parsedPrimary.errorCode === "UNAVAILABLE" ||
+      parsedPrimary.httpStatus === 429 ||
+      parsedPrimary.errorCode === "RESOURCE_EXHAUSTED";
+
+    if (!shouldTryBackup) {
+      throw primaryError;
+    }
+
+    console.warn(
+      "[CampusAssist /api/chat] Primary model unavailable, switching to backup model",
+      {
+        primaryModel: PRIMARY_GEMINI_MODEL,
+        backupModel: BACKUP_GEMINI_MODEL,
+        httpStatus: parsedPrimary.httpStatus,
+        errorCode: parsedPrimary.errorCode,
+        sanitizedMessage: parsedPrimary.sanitizedMessage,
+      }
+    );
+
+    const backupResult = await sendWithModelRetries({
+      ai,
+      model: BACKUP_GEMINI_MODEL,
+      history,
+      systemInstruction,
+      message,
+    });
+
+    return {
+      replyText: backupResult.replyText,
+      modelUsed: BACKUP_GEMINI_MODEL,
+      attemptsUsed: MAX_ATTEMPTS_PER_MODEL + backupResult.attemptsUsed,
+    };
+  }
+}
+
+/**
  * Converts frontend chat history into the exact format expected by @google/genai,
  * making sure turns start with "user" and alternate cleanly between "user" and "model".
  */
@@ -299,7 +465,20 @@ function getFriendlyErrorDetails(parsed: ParsedGeminiError): {
   ) {
     return {
       status: 502,
-      message: `The configured Gemini AI model (${GEMINI_MODEL}) was not found or is unavailable for this API key ${diagnosticTag}.`,
+      message: `The configured Gemini AI model was not found or is unavailable for this API key ${diagnosticTag}.`,
+    };
+  }
+
+  if (
+    httpStatus === 503 ||
+    errorCode === "UNAVAILABLE" ||
+    lowerMessage.includes("high demand") ||
+    lowerMessage.includes("unavailable")
+  ) {
+    return {
+      status: 503,
+      message:
+        "CampusAssist is experiencing high demand right now and both AI models are temporarily busy. Please wait a few seconds and try again.",
     };
   }
 
@@ -333,7 +512,8 @@ function getFriendlyErrorDetails(parsed: ParsedGeminiError): {
  * POST /api/chat
  * Receives the student's message and conversation history from the frontend,
  * retrieves verified FAQ context on the server (if data/parul-university-faq.txt exists),
- * calls Google Gemini Developer API safely on the server, and returns the AI reply + sources.
+ * calls Google Gemini Developer API safely on the server with retries and fallback,
+ * and returns the AI reply + sources.
  */
 export async function POST(request: Request) {
   const apiKey = readServerApiKey();
@@ -410,32 +590,33 @@ export async function POST(request: Request) {
     // 4. Build conversation history for multi-turn chat
     const history = buildGeminiHistory(body.history);
 
-    // 5. Initialize the official @google/genai client locked to the Gemini Developer API
-    // Explicitly setting vertexai: false prevents GOOGLE_GENAI_USE_VERTEXAI or
-    // GOOGLE_GENAI_USE_ENTERPRISE environment variables from switching to Vertex AI.
+    // 5. Initialize the official @google/genai client locked to the Gemini Developer API.
+    // retryOptions.attempts = 1 prevents the SDK's internal 5-attempt / 60s retry loop
+    // from exhausting Vercel serverless timeouts before our backup model runs.
     const ai = new GoogleGenAI({
       apiKey,
       vertexai: false,
       httpOptions: {
         baseUrl: GEMINI_DEVELOPER_API_URL,
+        retryOptions: {
+          attempts: 1,
+        },
       },
     });
 
-    const chat = ai.chats.create({
-      model: GEMINI_MODEL,
-      history,
-      config: {
+    // 6. Send the student's new message with exponential-backoff retries & backup fallback
+    const { replyText, modelUsed, attemptsUsed } =
+      await generateReplyWithFallback({
+        ai,
+        history,
         systemInstruction,
-      },
-    });
-
-    // 6. Send the student's new message and wait for Gemini's reply
-    const response = await chat.sendMessage({ message });
-    const replyText = response.text?.trim();
+        message,
+      });
 
     if (!replyText) {
       console.error("[CampusAssist /api/chat] Empty Gemini response", {
         hasGeminiApiKey,
+        model: modelUsed,
         errorName: "EmptyResponseError",
         httpStatus: 502,
         errorCode: "EMPTY_RESPONSE",
@@ -450,6 +631,13 @@ export async function POST(request: Request) {
         { status: 502 }
       );
     }
+
+    // Log which model succeeded without exposing any API keys or secrets
+    console.info("[CampusAssist /api/chat] Response generated", {
+      model: modelUsed,
+      usedBackupModel: modelUsed !== PRIMARY_GEMINI_MODEL,
+      attemptsUsed,
+    });
 
     return NextResponse.json({
       reply: replyText,
